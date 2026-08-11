@@ -1,8 +1,9 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import os
-import base64  
+import base64
 import requests
 from groq import Groq
 from azure.ai.inference import ChatCompletionsClient
@@ -15,7 +16,7 @@ load_dotenv()
 app = FastAPI(
     title="DevMind AI",
     description="AI-powered developer tools — Microsoft Agents League Hackathon 2026",
-    version="2.0.0"
+    version="2.1.0"
 )
 
 app.add_middleware(
@@ -24,30 +25,70 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-from fastapi.responses import FileResponse
+
 
 @app.get("/")
 def serve_frontend():
     return FileResponse("index.html")
 
-# Groq client — fast per-file analysis (Steps 2 & 3)
+
+# Groq client — fast per-file analysis (Steps 2 & 3) and Foundry fallback (Step 4)
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
-# Microsoft Foundry IQ client — grounded final synthesis (Step 4)
-# Accessed via GitHub Models / Azure AI Inference endpoint
-foundry_client = ChatCompletionsClient(
-    endpoint="https://models.inference.ai.azure.com",
-    credential=AzureKeyCredential(os.getenv("GITHUB_TOKEN")),
-)
+# Retired GitHub Models endpoint (returns 404 as of July 30, 2026)
+_RETIRED_GITHUB_MODELS_ENDPOINT = "https://models.inference.ai.azure.com"
 
 
+def _create_foundry_client():
+    """Build a Microsoft Foundry / Azure AI Inference client when configured.
+
+    GitHub Models (`models.inference.ai.azure.com`) was retired on July 30, 2026.
+    Use a real Azure AI Foundry deployment instead:
+
+      AZURE_AI_CHAT_ENDPOINT  — e.g. https://<resource>.services.ai.azure.com/models
+      AZURE_AI_CHAT_KEY       — Foundry / Azure AI API key
+      AZURE_AI_MODEL          — deployment / model name (default: gpt-4o)
+    """
+    endpoint = (
+        os.getenv("AZURE_AI_CHAT_ENDPOINT")
+        or os.getenv("AZURE_INFERENCE_ENDPOINT")
+        or os.getenv("FOUNDRY_ENDPOINT")
+        or ""
+    ).strip().rstrip("/")
+
+    key = (
+        os.getenv("AZURE_AI_CHAT_KEY")
+        or os.getenv("AZURE_INFERENCE_CREDENTIAL")
+        or os.getenv("AZURE_AI_API_KEY")
+        or os.getenv("FOUNDRY_API_KEY")
+        or ""
+    ).strip()
+
+    model = (
+        os.getenv("AZURE_AI_MODEL")
+        or os.getenv("FOUNDRY_MODEL")
+        or "gpt-4o"
+    ).strip()
+
+    # Never use the retired GitHub Models endpoint — it always 404s now.
+    if not endpoint or not key or endpoint.startswith(_RETIRED_GITHUB_MODELS_ENDPOINT):
+        return None, None
+
+    return (
+        ChatCompletionsClient(
+            endpoint=endpoint,
+            credential=AzureKeyCredential(key),
+        ),
+        model,
+    )
+
+
+foundry_client, foundry_model = _create_foundry_client()
 
 
 class CodeInput(BaseModel):
     code: str
     language: str = "python"
-
-
 
 
 @app.post("/review")
@@ -152,11 +193,30 @@ Description:"""
     return {"commit": response.choices[0].message.content}
 
 
-
-
 class RepoInput(BaseModel):
     repo_url: str
     github_token: str = ""
+
+
+def parse_github_repo(repo_url: str):
+    """Parse owner/repo from a GitHub URL or shorthand."""
+    cleaned = repo_url.strip()
+    if "github.com/" not in cleaned:
+        return None, None, "Invalid GitHub URL. Use format: https://github.com/owner/repo"
+
+    path = cleaned.split("github.com/")[-1]
+    path = path.split("?")[0].split("#")[0].strip("/")
+    parts = [p for p in path.split("/") if p]
+
+    if len(parts) < 2:
+        return None, None, "Invalid GitHub URL format"
+
+    owner = parts[0]
+    repo = parts[1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+
+    return owner, repo, None
 
 
 def get_repo_files(owner: str, repo: str, token: str = "") -> list:
@@ -170,27 +230,39 @@ def get_repo_files(owner: str, repo: str, token: str = "") -> list:
 
     try:
         # Get repository
-        repo_url = f"https://api.github.com/repos/{owner}/{repo}"
-        repo_res = requests.get(repo_url, headers=headers)
+        repo_api_url = f"https://api.github.com/repos/{owner}/{repo}"
+        repo_res = requests.get(repo_api_url, headers=headers, timeout=30)
 
         print("REPO STATUS:", repo_res.status_code)
 
+        if repo_res.status_code == 404:
+            print(repo_res.text)
+            return {"error": f"Repository not found: {owner}/{repo}. Check the URL or make sure the repo is public."}
+
+        if repo_res.status_code == 401:
+            print(repo_res.text)
+            return {"error": "GitHub authentication failed. Check GITHUB_TOKEN."}
+
+        if repo_res.status_code == 403:
+            print(repo_res.text)
+            return {"error": "GitHub API rate limit or access denied. Set GITHUB_TOKEN for higher limits."}
+
         if repo_res.status_code != 200:
             print(repo_res.text)
-            return []
+            return {"error": f"GitHub API error ({repo_res.status_code}) while fetching repository."}
 
         default_branch = repo_res.json().get("default_branch", "main")
         print("DEFAULT BRANCH:", default_branch)
 
         # Get full tree
         tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1"
-        tree_res = requests.get(tree_url, headers=headers)
+        tree_res = requests.get(tree_url, headers=headers, timeout=30)
 
         print("TREE STATUS:", tree_res.status_code)
 
         if tree_res.status_code != 200:
             print(tree_res.text)
-            return []
+            return {"error": f"Could not fetch repository file tree for {owner}/{repo}."}
 
         tree = tree_res.json().get("tree", [])
 
@@ -226,7 +298,7 @@ def get_repo_files(owner: str, repo: str, token: str = "") -> list:
 
         for path in code_files[:20]:
             content_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}"
-            content_res = requests.get(content_url, headers=headers)
+            content_res = requests.get(content_url, headers=headers, timeout=30)
 
             print(f"FETCHING {path}:", content_res.status_code)
 
@@ -250,11 +322,14 @@ def get_repo_files(owner: str, repo: str, token: str = "") -> list:
 
         print("FILES RETURNED:", len(files_content))
 
+        if not files_content:
+            return {"error": f"No supported code files found in {owner}/{repo}."}
+
         return files_content
 
     except Exception as e:
         print("GET_REPO_FILES ERROR:", str(e))
-        return []
+        return {"error": f"Failed to fetch repository files: {str(e)}"}
 
 
 def analyze_file(file_path: str, content: str) -> str:
@@ -316,28 +391,13 @@ Max 200 words. Focus on cross-file patterns only, not individual file issues."""
     return response.choices[0].message.content
 
 
-def generate_final_report(repo_name: str, file_analyses: list, cross_ref: str) -> str:
-    """Step 4: Generate unified Project Health Report via Microsoft Foundry IQ.
-
-    This is the Microsoft Foundry IQ integration step.
-    Uses Azure AI Inference endpoint (GitHub Models / GPT-4o) to deliver
-    grounded, cited, structured final synthesis — reducing hallucination
-    by grounding the model on concrete per-file evidence from Steps 2 & 3.
-    """
-    analyses_text = "\n\n".join([
-        f"File: {a['path']}\n{a['analysis']}"
-        for a in file_analyses
-    ])
-
-    response = foundry_client.complete(
-        messages=[
-            SystemMessage(
-                content="""You are DevMind AI Agent — an elite code intelligence system powered by Microsoft Foundry IQ.
+_REPORT_SYSTEM_PROMPT = """You are DevMind AI Agent — an elite code intelligence system powered by Microsoft Foundry IQ.
 Your role: deliver grounded, structured, actionable project health reports.
 Always cite specific file names when referencing issues. Avoid generic advice."""
-            ),
-            UserMessage(
-                content=f"""Repository: {repo_name}
+
+
+def _build_report_user_prompt(repo_name: str, analyses_text: str, cross_ref: str) -> str:
+    return f"""Repository: {repo_name}
 
 === INDIVIDUAL FILE ANALYSES (Steps 2) ===
 {analyses_text}
@@ -375,12 +435,60 @@ Generate a comprehensive Project Health Report:
 5.
 
 Be specific, cite file names, avoid generic advice."""
-            )
+
+
+def _generate_report_with_foundry(repo_name: str, analyses_text: str, cross_ref: str) -> str:
+    response = foundry_client.complete(
+        messages=[
+            SystemMessage(content=_REPORT_SYSTEM_PROMPT),
+            UserMessage(content=_build_report_user_prompt(repo_name, analyses_text, cross_ref)),
         ],
-        model="gpt-4o",
-        max_tokens=1500
+        model=foundry_model,
+        max_tokens=1500,
     )
     return response.choices[0].message.content
+
+
+def _generate_report_with_groq(repo_name: str, analyses_text: str, cross_ref: str) -> str:
+    """Fallback synthesis when Azure AI Foundry is not configured or unavailable."""
+    response = groq_client.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        messages=[
+            {"role": "system", "content": _REPORT_SYSTEM_PROMPT},
+            {"role": "user", "content": _build_report_user_prompt(repo_name, analyses_text, cross_ref)},
+        ],
+        max_tokens=1500,
+    )
+    return response.choices[0].message.content
+
+
+def generate_final_report(repo_name: str, file_analyses: list, cross_ref: str) -> tuple:
+    """Step 4: Generate unified Project Health Report via Microsoft Foundry IQ.
+
+    Prefers Azure AI Foundry when AZURE_AI_CHAT_ENDPOINT + AZURE_AI_CHAT_KEY are set.
+    Falls back to Groq if Foundry is missing or fails (GitHub Models was retired).
+    Returns (report_text, synthesis_engine_label).
+    """
+    analyses_text = "\n\n".join([
+        f"File: {a['path']}\n{a['analysis']}"
+        for a in file_analyses
+    ])
+
+    if foundry_client is not None:
+        try:
+            report = _generate_report_with_foundry(repo_name, analyses_text, cross_ref)
+            return (
+                report,
+                f"Microsoft Foundry IQ — Azure AI Inference ({foundry_model})",
+            )
+        except Exception as e:
+            print("FOUNDRY ERROR (falling back to Groq):", str(e))
+
+    report = _generate_report_with_groq(repo_name, analyses_text, cross_ref)
+    return (
+        report,
+        "Groq / Llama-3.3-70b (Foundry fallback — set AZURE_AI_CHAT_ENDPOINT + AZURE_AI_CHAT_KEY)",
+    )
 
 
 @app.post("/agent/analyze-repo")
@@ -391,42 +499,31 @@ def analyze_repo(input: RepoInput):
     Step 1: Parse GitHub URL and fetch all code files (GitHub API)
     Step 2: Analyze each file individually (Groq / Llama-3.3-70b) — fast parallel reasoning
     Step 3: Cross-reference issues across all files (Groq / Llama-3.3-70b) — pattern detection
-    Step 4: Generate unified Project Health Report (Microsoft Foundry IQ / GPT-4o) — grounded synthesis
+    Step 4: Generate unified Project Health Report (Microsoft Foundry IQ / GPT-4o, with Groq fallback)
 
     Track: Reasoning Agents — Microsoft Agents League Hackathon 2026
-    Microsoft IQ Layer: Foundry IQ via Azure AI Inference (GitHub Models)
+    Microsoft IQ Layer: Foundry IQ via Azure AI Inference
     """
     try:
         # Step 1: Parse GitHub URL
-        repo_url = input.repo_url.strip()
-        if "github.com/" not in repo_url:
-            return {"error": "Invalid GitHub URL. Use format: https://github.com/owner/repo"}
+        owner, repo, parse_error = parse_github_repo(input.repo_url)
+        if parse_error:
+            return {"error": parse_error}
 
-        parts = repo_url.split("github.com/")[-1].strip("/").split("/")
-        if len(parts) < 2:
-            return {"error": "Invalid GitHub URL format"}
-
-        owner, repo = parts[0], parts[1]
         repo_name = f"{owner}/{repo}"
 
         # Step 1: Fetch code files via GitHub API
-        print("TOKEN EXISTS:", bool(os.getenv("GITHUB_TOKEN")))
-        files = get_repo_files(
-                owner,
-                repo,
-                os.getenv("GITHUB_TOKEN", "")
-        )
-        print("FILES FOUND:", len(files))
-        print("FILES:", files)
+        token = input.github_token.strip() or os.getenv("GITHUB_TOKEN", "")
+        print("TOKEN EXISTS:", bool(token))
+        files = get_repo_files(owner, repo, token)
+        print("FILES FOUND:", 0 if isinstance(files, dict) else len(files))
 
-        if not files:
+        if isinstance(files, dict) and files.get("error"):
             return {
-                "error": "No code files found",
+                "error": files["error"],
                 "repo": repo_name,
                 "owner": owner,
                 "repository": repo,
-                "github_token_provided": bool(input.github_token),
-                "debug": "Check Modal logs for REPO STATUS, TREE STATUS, CODE FILES, FILES RETURNED"
             }
 
         # Step 2: Analyze each file individually (fast Groq inference)
@@ -441,19 +538,26 @@ def analyze_repo(input: RepoInput):
         # Step 3: Cross-reference issues across all files
         cross_ref = cross_reference_issues(file_analyses)
 
-        # Step 4: Synthesize final report via Microsoft Foundry IQ
-        final_report = generate_final_report(repo_name, file_analyses, cross_ref)
+        # Step 4: Synthesize final report via Microsoft Foundry IQ (or Groq fallback)
+        final_report, intelligence_layer = generate_final_report(
+            repo_name, file_analyses, cross_ref
+        )
+
+        pipeline = [
+            "Step 1: GitHub API — fetched code files",
+            "Step 2: Groq / Llama-3.3-70b — per-file analysis",
+            "Step 3: Groq / Llama-3.3-70b — cross-file pattern detection",
+        ]
+        if intelligence_layer.startswith("Microsoft Foundry"):
+            pipeline.append("Step 4: Microsoft Foundry IQ — grounded synthesis")
+        else:
+            pipeline.append("Step 4: Groq / Llama-3.3-70b — synthesis (Foundry fallback)")
 
         return {
             "repo": repo_name,
             "files_analyzed": len(files),
-            "intelligence_layer": "Microsoft Foundry IQ — Azure AI Inference (GitHub Models / GPT-4o)",
-            "pipeline": [
-                "Step 1: GitHub API — fetched code files",
-                "Step 2: Groq / Llama-3.3-70b — per-file analysis",
-                "Step 3: Groq / Llama-3.3-70b — cross-file pattern detection",
-                "Step 4: Microsoft Foundry IQ / GPT-4o — grounded synthesis"
-            ],
+            "intelligence_layer": intelligence_layer,
+            "pipeline": pipeline,
             "file_analyses": file_analyses,
             "cross_reference_insights": cross_ref,
             "project_health_report": final_report,
@@ -461,4 +565,15 @@ def analyze_repo(input: RepoInput):
         }
 
     except Exception as e:
-        return {"error": f"Agent error: {str(e)}"}
+        print("ANALYZE_REPO ERROR:", str(e))
+        message = str(e)
+        if "Not Found" in message:
+            return {
+                "error": (
+                    "Agent error: Microsoft Foundry / model endpoint returned Not Found. "
+                    "GitHub Models was retired on July 30, 2026. "
+                    "Set AZURE_AI_CHAT_ENDPOINT and AZURE_AI_CHAT_KEY to a Foundry deployment, "
+                    "or ensure GROQ_API_KEY is set for the fallback synthesizer."
+                )
+            }
+        return {"error": f"Agent error: {message}"}
