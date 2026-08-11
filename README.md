@@ -40,8 +40,9 @@ Step 3 — Groq / Llama-3.3-70b  (cross-file reasoning)
     │
     ▼
 Step 4 — Microsoft Foundry IQ  ★ Required IQ Layer
-    Azure AI Inference endpoint (GitHub Models / GPT-4o)
+    Azure AI Foundry / Azure AI Inference (GPT-4o or your deployment)
     Synthesizes grounded, cited Project Health Report
+    (Falls back to Groq if Foundry is not configured)
     │
     ▼
 Project Health Report
@@ -56,9 +57,12 @@ This project uses **Microsoft Foundry IQ** as the intelligence synthesis layer.
 | Detail | Value |
 |--------|-------|
 | IQ Layer | Foundry IQ |
-| Endpoint | `https://models.inference.ai.azure.com` (Azure AI Inference) |
-| Model | GPT-4o via GitHub Models |
+| Endpoint | Your Azure AI Foundry deployment (e.g. `https://<resource>.services.ai.azure.com/models`) |
+| Model | Your Foundry deployment name (default `gpt-4o`) |
 | Role | Grounded final synthesis — reduces hallucination by grounding on structured per-file evidence from Steps 2 & 3 |
+| Fallback | Groq / Llama-3.3-70b if Foundry env vars are missing |
+
+> **Note (July 30, 2026):** GitHub Models (`models.inference.ai.azure.com`) was retired. This app no longer uses that endpoint. Configure a real Azure AI Foundry deployment, or rely on the Groq fallback for Step 4.
 
 The dual-model architecture is intentional: Groq/Llama handles fast parallel file analysis, while Foundry IQ handles the structured, cited final synthesis that requires higher reasoning quality.
 
@@ -71,7 +75,7 @@ The dual-model architecture is intentional: Groq/Llama handles fast parallel fil
 |-------|-----------|
 | Backend | FastAPI (Python) |
 | Fast Analysis | Groq + Llama-3.3-70b-versatile |
-| **Microsoft IQ** | **Foundry IQ — Azure AI Inference (GitHub Models / GPT-4o)** |
+| **Microsoft IQ** | **Foundry IQ — Azure AI Foundry / Azure AI Inference** |
 | Code Source | GitHub REST API |
 | Frontend | HTML + Vanilla JS |
 | Deployment | Render |
@@ -100,11 +104,17 @@ Create a `.env` file:
 ```
 GROQ_API_KEY=your_groq_api_key
 GITHUB_TOKEN=your_github_personal_access_token
+
+# Optional — Microsoft Foundry IQ (Step 4). Without these, Groq synthesizes the final report.
+AZURE_AI_CHAT_ENDPOINT=https://<your-resource>.services.ai.azure.com/models
+AZURE_AI_CHAT_KEY=your_azure_ai_foundry_key
+AZURE_AI_MODEL=gpt-4o
 ```
 
-> The `GITHUB_TOKEN` is used for two purposes:
-> 1. Microsoft Foundry IQ access via Azure AI Inference (GitHub Models endpoint)
-> 2. Higher GitHub API rate limits when fetching repository files
+> Env var roles:
+> 1. `GROQ_API_KEY` — Steps 2 & 3 (required), and Step 4 fallback
+> 2. `GITHUB_TOKEN` — higher GitHub API rate limits when fetching repository files
+> 3. `AZURE_AI_CHAT_ENDPOINT` + `AZURE_AI_CHAT_KEY` — Microsoft Foundry IQ for Step 4
 
 ```bash
 uvicorn main:app --reload
@@ -125,7 +135,7 @@ curl -X POST https://devmind-agent.onrender.com/agent/analyze-repo \
 {
   "repo": "owner/repo",
   "files_analyzed": 8,
-  "intelligence_layer": "Microsoft Foundry IQ — Azure AI Inference (GitHub Models / GPT-4o)",
+  "intelligence_layer": "Microsoft Foundry IQ — Azure AI Inference (gpt-4o)",
   "pipeline": ["Step 1: GitHub API", "Step 2: Groq/Llama", "Step 3: Cross-reference", "Step 4: Foundry IQ"],
   "file_analyses": [...],
   "cross_reference_insights": "...",
