@@ -432,36 +432,46 @@ def _build_report_user_prompt(repo_name: str, analyses_text: str, cross_ref: str
 === CROSS-FILE PATTERN ANALYSIS (Step 3) ===
 {cross_ref}
 
-Generate a comprehensive Project Health Report:
+Generate a comprehensive Project Health Report.
+Use EXACTLY these markdown headings (##) and keep each section short and scannable:
 
-## OVERALL HEALTH SCORE: [0-100]/100
+## OVERALL HEALTH SCORE
+Score: [0-100]/100
+One sentence explaining the score.
 
 ## EXECUTIVE SUMMARY
-(3-4 sentences on the overall state of the codebase)
+3-4 sentences on the overall state of the codebase.
 
-## CRITICAL ISSUES (fix immediately)
-- Issue | File(s) affected | Why it is critical
+## CRITICAL ISSUES
+- **Issue:** ... | **File(s):** ... | **Why critical:** ...
+(Use "None found." if empty.)
 
 ## HIGH PRIORITY ISSUES
-- Issue | File(s) affected
+- **Issue:** ... | **File(s):** ...
+(Use "None found." if empty.)
 
 ## SECURITY VULNERABILITIES
-- Vulnerability | Severity | File(s) affected
+- **Vulnerability:** ... | **Severity:** Critical/High/Medium/Low | **File(s):** ...
+(Use "None found." if empty.)
 
 ## CODE QUALITY OBSERVATIONS
-- Key observations with specific file references
+- Observation with specific file references
 
 ## ARCHITECTURE OVERVIEW
 - How the codebase is structured and key patterns observed
 
 ## TOP 5 RECOMMENDED ACTIONS
-1.
-2.
-3.
-4.
-5.
+1. Action — expected impact
+2. Action — expected impact
+3. Action — expected impact
+4. Action — expected impact
+5. Action — expected impact
 
-Be specific, cite file names, avoid generic advice."""
+Rules:
+- Be specific and cite file names
+- Prefer bullet lists over long paragraphs
+- Avoid generic advice
+- Do not invent issues that are not supported by the analyses above"""
 
 
 def _generate_report_with_foundry(repo_name: str, analyses_text: str, cross_ref: str) -> str:
@@ -515,7 +525,7 @@ def generate_final_report(repo_name: str, file_analyses: list, cross_ref: str) -
     report = _generate_report_with_groq(repo_name, analyses_text, cross_ref)
     return (
         report,
-        "Groq / Llama-3.3-70b (Foundry fallback — set AZURE_AI_CHAT_ENDPOINT + AZURE_AI_CHAT_KEY)",
+        "Groq / Llama-3.3-70b (synthesis fallback)",
     )
 
 
