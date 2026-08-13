@@ -33,7 +33,9 @@ def serve_frontend():
 
 
 # Groq client — fast per-file analysis (Steps 2 & 3) and Foundry fallback (Step 4)
-groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+# Allow boot without GROQ_API_KEY so /health works; tools will error clearly if missing.
+_groq_api_key = os.getenv("GROQ_API_KEY")
+groq_client = Groq(api_key=_groq_api_key) if _groq_api_key else None
 
 # Retired GitHub Models endpoint (returns 404 as of July 30, 2026)
 _RETIRED_GITHUB_MODELS_ENDPOINT = "https://models.inference.ai.azure.com"
@@ -86,6 +88,24 @@ def _create_foundry_client():
 foundry_client, foundry_model = _create_foundry_client()
 
 
+@app.get("/health")
+def health():
+    """Lightweight health check for Render / uptime probes."""
+    return {
+        "status": "ok",
+        "groq_configured": bool(os.getenv("GROQ_API_KEY")),
+        "foundry_configured": foundry_client is not None,
+        "version": app.version,
+    }
+
+
+def _require_groq():
+    if groq_client is None:
+        raise RuntimeError(
+            "GROQ_API_KEY is not set. Add it in the Render Environment tab and redeploy."
+        )
+
+
 class CodeInput(BaseModel):
     code: str
     language: str = "python"
@@ -93,6 +113,7 @@ class CodeInput(BaseModel):
 
 @app.post("/review")
 def review_code(input: CodeInput):
+    _require_groq()
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[{
@@ -111,6 +132,7 @@ class BugInput(BaseModel):
 
 @app.post("/bughunt")
 def hunt_bug(input: BugInput):
+    _require_groq()
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[{
@@ -129,6 +151,7 @@ class DocInput(BaseModel):
 
 @app.post("/devdocs")
 def generate_docs(input: DocInput):
+    _require_groq()
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[{
@@ -146,6 +169,7 @@ class ComplexityInput(BaseModel):
 
 @app.post("/complexity")
 def analyze_complexity(input: ComplexityInput):
+    _require_groq()
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[{
@@ -172,6 +196,7 @@ class CommitInput(BaseModel):
 
 @app.post("/commit")
 def generate_commit(input: CommitInput):
+    _require_groq()
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[{
@@ -334,6 +359,7 @@ def get_repo_files(owner: str, repo: str, token: str = "") -> list:
 
 def analyze_file(file_path: str, content: str) -> str:
     """Step 2: Analyze a single file for bugs, security issues, and code quality."""
+    _require_groq()
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[{
@@ -363,6 +389,7 @@ def cross_reference_issues(file_analyses: list) -> str:
     This is the ACTUAL Step 3 that was missing from the original — it finds
     issues that span multiple files, not just individual file problems.
     """
+    _require_groq()
     all_analyses = "\n\n".join([
         f"FILE: {a['path']}\n{a['analysis']}"
         for a in file_analyses
@@ -451,6 +478,7 @@ def _generate_report_with_foundry(repo_name: str, analyses_text: str, cross_ref:
 
 def _generate_report_with_groq(repo_name: str, analyses_text: str, cross_ref: str) -> str:
     """Fallback synthesis when Azure AI Foundry is not configured or unavailable."""
+    _require_groq()
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[

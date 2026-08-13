@@ -78,7 +78,7 @@ The dual-model architecture is intentional: Groq/Llama handles fast parallel fil
 | **Microsoft IQ** | **Foundry IQ — Azure AI Foundry / Azure AI Inference** |
 | Code Source | GitHub REST API |
 | Frontend | HTML + Vanilla JS |
-| Deployment | Render |
+| Deployment | Render (`render.yaml` Blueprint) |
 
 ## Developer Tools (Additional Endpoints)
 
@@ -121,6 +121,22 @@ uvicorn main:app --reload
 ```
 
 Open `http://localhost:8000` in your browser.
+
+## Deploy on Render (new account)
+
+1. Cancel “Create a project” if you only need a service, or name the project **DevMind**.
+2. **New → Web Service** (or **Blueprint** and select this repo — uses `render.yaml`).
+3. Connect GitHub repo `allen745/DEVMIND-AGENT`, branch `main`.
+4. Render settings (Blueprint fills these automatically):
+   - **Build:** `pip install -r requirements.txt`
+   - **Start:** `uvicorn main:app --host 0.0.0.0 --port $PORT`
+   - **Health check:** `/health`
+5. **Environment** → add at least:
+   - `GROQ_API_KEY` = your Groq key (required)
+   - `GITHUB_TOKEN` = optional, better GitHub API rate limits
+6. Deploy → open the new `*.onrender.com` URL and run **Analyze Repository**.
+
+The frontend uses `window.location.origin`, so it always talks to the same Render service (no hardcoded old URL).
 
 ## Agent API
 

@@ -491,7 +491,8 @@
 <div class="toast" id="toast"></div>
 
 <script>
-  const API = "https://devmind-agent.onrender.com";
+  // Same-origin so any Render URL works after redeploy (no hardcoded old host)
+  const API = window.location.origin;
 
   // ── TAB SWITCHING ──
   function switchTab(name) {
